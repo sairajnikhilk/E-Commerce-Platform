@@ -10,7 +10,7 @@ app.secret_key = "change-this-secret-key"
 CORS(app, supports_credentials=True, origins=["http://localhost:5173"])
 bcrypt = Bcrypt(app)
 
-# DB CONNECTION
+# ---------------- DB CONNECTION ----------------
 DB_CONFIG = {
     "host": "localhost",
     "user": "root",
@@ -21,7 +21,7 @@ DB_CONFIG = {
 def get_db():
     return mysql.connector.connect(**DB_CONFIG)
 
-# UPLOAD CONFIG (Task 14)
+# ---------------- UPLOAD CONFIG (Task 14) ----------------
 UPLOAD_FOLDER = 'static/uploads'
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'webp'}
 MAX_FILE_SIZE = 2 * 1024 * 1024  # 2 MB
@@ -35,8 +35,9 @@ def allowed_file(filename):
     return ext in ALLOWED_EXTENSIONS
 
 
+# =================================================
 # AUTH ROUTES
-
+# =================================================
 @app.route('/api/register', methods=['POST'])
 def register():
     data = request.get_json()
@@ -119,41 +120,63 @@ def admin_required():
     return session.get('role') == 'admin'
 
 
+# =================================================
 # PRODUCT ROUTES (public)
+# =================================================
 @app.route('/api/products', methods=['GET'])
 def get_products():
+    import math
     category = request.args.get('category')
-    search = request.args.get('search')
-    sort = request.args.get('sort')
+    search   = request.args.get('search')
+    sort     = request.args.get('sort')
+    page     = int(request.args.get('page', 1))
+    limit    = int(request.args.get('limit', 8))
+    offset   = (page - 1) * limit
 
-    query = """
-        SELECT p.*, c.name AS category_name
-        FROM products p
-        LEFT JOIN categories c ON p.category_id = c.id
-        WHERE 1=1
-    """
-    params = []
+    conditions = []
+    params     = []
 
     if category:
-        query += " AND p.category_id = %s"
+        conditions.append('p.category_id = %s')
         params.append(category)
     if search:
-        query += " AND p.name LIKE %s"
+        conditions.append('p.name LIKE %s')
         params.append(f"%{search}%")
 
+    where = 'WHERE ' + ' AND '.join(conditions) if conditions else ''
+
+    order_clause = 'ORDER BY p.created_at DESC'
     if sort == 'price_asc':
-        query += " ORDER BY p.price ASC"
+        order_clause = 'ORDER BY p.price ASC'
     elif sort == 'price_desc':
-        query += " ORDER BY p.price DESC"
+        order_clause = 'ORDER BY p.price DESC'
     elif sort == 'newest':
-        query += " ORDER BY p.created_at DESC"
+        order_clause = 'ORDER BY p.created_at DESC'
+
+    base = f"""
+        FROM products p
+        LEFT JOIN categories c ON p.category_id = c.id
+        {where}
+    """
+
+    count_sql = 'SELECT COUNT(*) AS total ' + base
+    data_sql  = 'SELECT p.*, c.name AS category_name ' + base + ' ' + order_clause + ' LIMIT %s OFFSET %s'
 
     db = get_db()
     cursor = db.cursor(dictionary=True)
-    cursor.execute(query, params)
+    cursor.execute(count_sql, params)
+    total = cursor.fetchone()["total"]
+    cursor.execute(data_sql, params + [limit, offset])
     products = cursor.fetchall()
     cursor.close(); db.close()
-    return jsonify(products), 200
+
+    return jsonify({
+        "products":    products,
+        "total":       total,
+        "page":        page,
+        "limit":       limit,
+        "total_pages": math.ceil(total / limit) if total > 0 else 1
+    }), 200
 
 
 @app.route('/api/products/<int:pid>', methods=['GET'])
@@ -183,7 +206,9 @@ def get_categories():
     return jsonify(cats), 200
 
 
+# =================================================
 # PRODUCT ROUTES (admin only)
+# =================================================
 @app.route('/api/products', methods=['POST'])
 def create_product():
     if not admin_required():
@@ -238,7 +263,9 @@ def delete_product(pid):
     return jsonify({"message": "Product deleted"}), 200
 
 
+# =================================================
 # ORDER ROUTES (customer)
+# =================================================
 @app.route('/api/orders', methods=['POST'])
 def create_order():
     if not login_required():
@@ -320,16 +347,26 @@ def my_orders():
 # =================================================
 @app.route('/api/orders', methods=['GET'])
 def all_orders():
+    import math
     if not admin_required():
         return jsonify({"error": "Admin access required"}), 403
 
+    page  = int(request.args.get('page', 1))
+    limit = int(request.args.get('limit', 10))
+    offset = (page - 1) * limit
+
     db = get_db()
     cursor = db.cursor(dictionary=True)
+
+    cursor.execute('SELECT COUNT(*) AS total FROM orders')
+    total = cursor.fetchone()["total"]
+
     cursor.execute("""
         SELECT o.*, u.name AS customer_name
         FROM orders o JOIN users u ON o.user_id = u.id
         ORDER BY o.ordered_at DESC
-    """)
+        LIMIT %s OFFSET %s
+    """, (limit, offset))
     orders = cursor.fetchall()
 
     for order in orders:
@@ -341,7 +378,13 @@ def all_orders():
         order['items'] = cursor.fetchall()
 
     cursor.close(); db.close()
-    return jsonify(orders), 200
+    return jsonify({
+        "orders":      orders,
+        "total":       total,
+        "page":        page,
+        "limit":       limit,
+        "total_pages": math.ceil(total / limit) if total > 0 else 1
+    }), 200
 
 
 @app.route('/api/orders/<int:oid>/status', methods=['PUT'])

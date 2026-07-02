@@ -17,19 +17,28 @@ export default function ProductCard({ product }) {
 
   return (
     <Link to={`/products/${product.id}`} className="product-card">
-      {product.image_url ? (
-        <img src={`${IMAGE_BASE}${product.image_url}`} alt={product.name} />
-      ) : (
-        <div className="img-placeholder">No image</div>
-      )}
+      <div className="product-card-img-wrap">
+        {product.image_url ? (
+          <img src={`${IMAGE_BASE}${product.image_url}`} alt={product.name} />
+        ) : (
+          <div className="img-placeholder">
+            <span className="img-placeholder-icon">🛍️</span>
+            No image
+          </div>
+        )}
+        {product.stock < 1 && (
+          <span className="out-of-stock-overlay">Out of stock</span>
+        )}
+      </div>
 
-      <span className="category-pill">{product.category_name}</span>
-      <h3>{product.name}</h3>
-      <p className="price">₹{product.price}</p>
-
-      <button onClick={handleAdd} disabled={product.stock < 1}>
-        {product.stock < 1 ? 'Out of Stock' : 'Add to Cart'}
-      </button>
+      <div className="product-card-body">
+        <span className="category-pill">{product.category_name}</span>
+        <h3>{product.name}</h3>
+        <p className="price">₹{Number(product.price).toLocaleString('en-IN')}</p>
+        <button onClick={handleAdd} disabled={product.stock < 1}>
+          {product.stock < 1 ? 'Out of Stock' : 'Add to Cart'}
+        </button>
+      </div>
     </Link>
   )
 }
