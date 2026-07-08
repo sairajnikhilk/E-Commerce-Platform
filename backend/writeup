@@ -1,0 +1,11 @@
+1. Access token vs refresh token
+Access token is what gets sent with every request to prove I'm logged in — short-lived (15 min) so if it leaks, it's useless fast. Refresh token just gets me a new access token without logging in again, lasts longer (7 days) since it's used way less often, so it's less exposed.
+
+2. Axios interceptor
+It's a function that runs automatically on every request/response, so I don't have to manually attach the token everywhere. I set it up once in api.js to add Authorization: Bearer <token> to every call — way less error-prone than pasting that header on every single API call by hand.
+
+3. What happens when the access token expires
+Next request goes out with the dead token → Flask returns 401 → my response interceptor catches it, grabs the refresh token from localStorage, calls /api/refresh → gets a new access token, saves it, retries the original request automatically. User doesn't notice anything. If the refresh token's dead too, it clears storage and sends me to /login.
+
+4. JWT vs Flask sessions
+Sessions: server stores your login state and gives you a cookie pointing to it, has to look it up every request. JWT: server signs your info into a token and just verifies the signature — doesn't need to remember anything. Better for React because frontend and backend run on different ports, so cookies get messy across origins. JWT in a header just works without that hassle, and it'd work the same for mobile too.

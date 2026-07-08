@@ -1,13 +1,19 @@
 import os
 import uuid
-from flask import Flask, request, jsonify, session
+from functools import wraps
+from datetime import timedelta, datetime, timezone
+
+from flask import Flask, request, jsonify
 from flask_bcrypt import Bcrypt
 from flask_cors import CORS
+from flask_jwt_extended import (
+    JWTManager, create_access_token, create_refresh_token,
+    jwt_required, get_jwt_identity, get_jwt
+)
 import mysql.connector
 
 app = Flask(__name__)
-app.secret_key = "change-this-secret-key"
-CORS(app, supports_credentials=True, origins=["http://localhost:5173"])
+CORS(app, origins=["http://localhost:5173"])  # no cookies now -> no supports_credentials needed
 bcrypt = Bcrypt(app)
 
 # ---------------- DB CONNECTION ----------------
@@ -21,6 +27,63 @@ DB_CONFIG = {
 def get_db():
     return mysql.connector.connect(**DB_CONFIG)
 
+# ---------------- JWT CONFIG (Task 16) ----------------
+app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET_KEY', 'change-this-jwt-secret-in-production')
+app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(minutes=15)
+app.config['JWT_REFRESH_TOKEN_EXPIRES'] = timedelta(days=7)
+app.config['JWT_TOKEN_LOCATION'] = ['headers']
+app.config['JWT_HEADER_NAME'] = 'Authorization'
+app.config['JWT_HEADER_TYPE'] = 'Bearer'
+
+jwt = JWTManager(app)
+
+
+# =================================================
+# TOKEN BLOCKLIST (bonus: revoke on logout)
+# revoked_tokens(jti VARCHAR(36) PRIMARY KEY, expires_at TIMESTAMP)
+# =================================================
+@jwt.token_in_blocklist_loader
+def check_if_token_revoked(jwt_header, jwt_payload):
+    jti = jwt_payload["jti"]
+    db = get_db()
+    cursor = db.cursor(dictionary=True)
+    cursor.execute("SELECT jti FROM revoked_tokens WHERE jti=%s", (jti,))
+    revoked = cursor.fetchone() is not None
+    cursor.close(); db.close()
+    return revoked
+
+
+# ---------------- JWT ERROR HANDLERS ----------------
+@jwt.expired_token_loader
+def expired_token_callback(jwt_header, jwt_payload):
+    return jsonify({"error": "Token has expired", "code": "token_expired"}), 401
+
+@jwt.invalid_token_loader
+def invalid_token_callback(reason):
+    return jsonify({"error": "Invalid token", "code": "invalid_token"}), 401
+
+@jwt.unauthorized_loader
+def missing_token_callback(reason):
+    return jsonify({"error": "Authorization token required", "code": "auth_required"}), 401
+
+@jwt.revoked_token_loader
+def revoked_token_callback(jwt_header, jwt_payload):
+    return jsonify({"error": "Token has been revoked", "code": "token_revoked"}), 401
+
+
+# ---------------- ROLE-BASED DECORATOR ----------------
+def admin_required(fn):
+    """Wrap a route with @jwt_required() and additionally check the 'role' claim."""
+    @wraps(fn)
+    @jwt_required()
+    def wrapper(*args, **kwargs):
+        claims = get_jwt()
+        if claims.get('role') != 'admin':
+            return jsonify({"error": "Admin access required"}), 403
+        return fn(*args, **kwargs)
+    return wrapper
+
+
 # ---------------- UPLOAD CONFIG (Task 14) ----------------
 UPLOAD_FOLDER = 'static/uploads'
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'webp'}
@@ -33,6 +96,15 @@ app.config['MAX_CONTENT_LENGTH'] = MAX_FILE_SIZE
 def allowed_file(filename):
     ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
     return ext in ALLOWED_EXTENSIONS
+
+
+def make_tokens(user):
+    """Create a matched access/refresh pair for a user row."""
+    identity = str(user['id'])
+    claims = {'role': user['role'], 'name': user['name']}
+    access_token = create_access_token(identity=identity, additional_claims=claims)
+    refresh_token = create_refresh_token(identity=identity, additional_claims=claims)
+    return access_token, refresh_token
 
 
 # =================================================
@@ -65,9 +137,14 @@ def register():
     user_id = cursor.lastrowid
     cursor.close(); db.close()
 
-    session['user_id'] = user_id
-    session['role'] = 'customer'
-    return jsonify({"id": user_id, "name": name, "email": email, "role": "customer"}), 201
+    user = {'id': user_id, 'name': name, 'role': 'customer'}
+    access_token, refresh_token = make_tokens(user)
+
+    return jsonify({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "user": {"id": user_id, "name": name, "email": email, "role": "customer"}
+    }), 201
 
 
 @app.route('/api/login', methods=['POST'])
@@ -85,39 +162,73 @@ def login():
     if not user or not bcrypt.check_password_hash(user['password'], password):
         return jsonify({"error": "Invalid email or password"}), 401
 
-    session['user_id'] = user['id']
-    session['role'] = user['role']
+    access_token, refresh_token = make_tokens(user)
+
     return jsonify({
-        "id": user['id'], "name": user['name'],
-        "email": user['email'], "role": user['role']
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "user": {
+            "id": user['id'], "name": user['name'],
+            "email": user['email'], "role": user['role']
+        }
     }), 200
 
 
+@app.route('/api/refresh', methods=['POST'])
+@jwt_required(refresh=True)
+def refresh():
+    user_id = get_jwt_identity()
+
+    db = get_db()
+    cursor = db.cursor(dictionary=True)
+    cursor.execute("SELECT * FROM users WHERE id=%s", (user_id,))
+    user = cursor.fetchone()
+    cursor.close(); db.close()
+
+    if not user:
+        return jsonify({"error": "User no longer exists"}), 401
+
+    new_access_token = create_access_token(
+        identity=str(user['id']),
+        additional_claims={'role': user['role'], 'name': user['name']}
+    )
+    return jsonify({"access_token": new_access_token}), 200
+
+
 @app.route('/api/logout', methods=['GET'])
+@jwt_required(verify_type=False)  # accept either an access or refresh token
 def logout():
-    session.clear()
+    jwt_data = get_jwt()
+    jti = jwt_data["jti"]
+    exp = jwt_data["exp"]
+    expires_at = datetime.fromtimestamp(exp, tz=timezone.utc)
+
+    db = get_db()
+    cursor = db.cursor()
+    cursor.execute(
+        "INSERT IGNORE INTO revoked_tokens (jti, expires_at) VALUES (%s, %s)",
+        (jti, expires_at)
+    )
+    db.commit()
+    cursor.close(); db.close()
+
     return jsonify({"message": "Logged out"}), 200
 
 
 @app.route('/api/me', methods=['GET'])
+@jwt_required()
 def me():
-    if 'user_id' not in session:
-        return jsonify({"error": "Not logged in"}), 401
+    user_id = get_jwt_identity()
 
     db = get_db()
     cursor = db.cursor(dictionary=True)
-    cursor.execute("SELECT id, name, email, role FROM users WHERE id=%s", (session['user_id'],))
+    cursor.execute("SELECT id, name, email, role FROM users WHERE id=%s", (user_id,))
     user = cursor.fetchone()
     cursor.close(); db.close()
+
+    if not user:
+        return jsonify({"error": "User not found"}), 404
     return jsonify(user), 200
-
-
-def login_required():
-    return 'user_id' in session
-
-
-def admin_required():
-    return session.get('role') == 'admin'
 
 
 # =================================================
@@ -210,10 +321,8 @@ def get_categories():
 # PRODUCT ROUTES (admin only)
 # =================================================
 @app.route('/api/products', methods=['POST'])
+@admin_required
 def create_product():
-    if not admin_required():
-        return jsonify({"error": "Admin access required"}), 403
-
     data = request.get_json()
     db = get_db()
     cursor = db.cursor()
@@ -231,10 +340,8 @@ def create_product():
 
 
 @app.route('/api/products/<int:pid>', methods=['PUT'])
+@admin_required
 def update_product(pid):
-    if not admin_required():
-        return jsonify({"error": "Admin access required"}), 403
-
     data = request.get_json()
     db = get_db()
     cursor = db.cursor()
@@ -251,10 +358,8 @@ def update_product(pid):
 
 
 @app.route('/api/products/<int:pid>', methods=['DELETE'])
+@admin_required
 def delete_product(pid):
-    if not admin_required():
-        return jsonify({"error": "Admin access required"}), 403
-
     db = get_db()
     cursor = db.cursor()
     cursor.execute("DELETE FROM products WHERE id=%s", (pid,))
@@ -267,10 +372,9 @@ def delete_product(pid):
 # ORDER ROUTES (customer)
 # =================================================
 @app.route('/api/orders', methods=['POST'])
+@jwt_required()
 def create_order():
-    if not login_required():
-        return jsonify({"error": "Login required"}), 401
-
+    user_id = get_jwt_identity()
     data = request.get_json()
     items = data.get('items', [])
     address = data.get('address')
@@ -299,7 +403,7 @@ def create_order():
     # Step 2: create order
     cursor.execute(
         "INSERT INTO orders (user_id, total_amount, status, address) VALUES (%s,%s,%s,%s)",
-        (session['user_id'], total_amount, 'Pending', address)
+        (user_id, total_amount, 'Pending', address)
     )
     db.commit()
     order_id = cursor.lastrowid
@@ -321,13 +425,13 @@ def create_order():
 
 
 @app.route('/api/orders/my', methods=['GET'])
+@jwt_required()
 def my_orders():
-    if not login_required():
-        return jsonify({"error": "Login required"}), 401
+    user_id = get_jwt_identity()
 
     db = get_db()
     cursor = db.cursor(dictionary=True)
-    cursor.execute("SELECT * FROM orders WHERE user_id=%s ORDER BY ordered_at DESC", (session['user_id'],))
+    cursor.execute("SELECT * FROM orders WHERE user_id=%s ORDER BY ordered_at DESC", (user_id,))
     orders = cursor.fetchall()
 
     for order in orders:
@@ -346,11 +450,9 @@ def my_orders():
 # ORDER ROUTES (admin)
 # =================================================
 @app.route('/api/orders', methods=['GET'])
+@admin_required
 def all_orders():
     import math
-    if not admin_required():
-        return jsonify({"error": "Admin access required"}), 403
-
     page  = int(request.args.get('page', 1))
     limit = int(request.args.get('limit', 10))
     offset = (page - 1) * limit
@@ -388,10 +490,8 @@ def all_orders():
 
 
 @app.route('/api/orders/<int:oid>/status', methods=['PUT'])
+@admin_required
 def update_order_status(oid):
-    if not admin_required():
-        return jsonify({"error": "Admin access required"}), 403
-
     data = request.get_json()
     status = data.get('status')
     valid_statuses = ['Pending', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled']
@@ -407,9 +507,10 @@ def update_order_status(oid):
 
 
 # =================================================
-# IMAGE UPLOAD ROUTE (Task 14)
+# IMAGE UPLOAD ROUTE (Task 14) — admin only
 # =================================================
 @app.route('/api/upload', methods=['POST'])
+@admin_required
 def upload_image():
     if 'image' not in request.files:
         return jsonify({"error": "No file provided"}), 400
