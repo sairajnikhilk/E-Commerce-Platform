@@ -1,0 +1,7 @@
+Flask
+flask-bcrypt
+flask-cors
+flask-jwt-extended
+flask-socketio
+eventlet
+mysql-connector-python
